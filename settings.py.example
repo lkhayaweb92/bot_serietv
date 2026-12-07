@@ -78,3 +78,11 @@ from telebot import TeleBot
 from telebot import types
 bot = TeleBot(BOT_TOKEN, threaded=False)
 hideBoard = types.ReplyKeyboardRemove()
+
+# --- Configurazione Pannello Web ---
+WEB_HOST = '0.0.0.0'
+WEB_PORT = 5000
+WEB_BASE_URL = 'http://localhost:5000' # Cambia con il tuo IP/dominio pubblico (o tunnel HTTPS come ngrok/Cloudflare)
+WEB_USE_WEBAPP = False # Imposta su True se WEB_BASE_URL è HTTPS (richiesto da Telegram per Mini App interna)
+WEB_TOKEN_MINUTES = 10
+

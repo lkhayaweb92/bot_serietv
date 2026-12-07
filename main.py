@@ -1,11 +1,13 @@
 from telebot import types
 from settings import *
 from sqlalchemy         import create_engine
-from model import Livello, Utente, Database, Collezionabili, use_dragon_balls_logic, Season, SeasonTier, UserSeasonProgress, BossTemplate, ActiveRaid, RaidParticipant, Dungeon, ActiveDungeon, DungeonParticipant, spawn_random_seasonal_boss, boss_auto_attack_job, check_raid_start_job, DailyShop, AchievementCategory, Achievement, UserAchievement, UserCharacter, MarketListing, Transformation, UserTransformation
+from model import Livello, Utente, Database, Collezionabili, Fazione, UserEquipment, use_dragon_balls_logic, Season, SeasonTier, UserSeasonProgress, BossTemplate, ActiveRaid, RaidParticipant, Dungeon, ActiveDungeon, DungeonParticipant, spawn_random_seasonal_boss, boss_auto_attack_job, check_raid_start_job, DailyShop, AchievementCategory, Achievement, UserAchievement, UserCharacter, MarketListing, Transformation, UserTransformation
 from saga_pass.saga_pass import SagaPassHandler
 from channel_downloader.channel_downloader import ChannelDownloader
 import Points
 from telebot import util
+from web_panel import start_web_server_thread, generate_panel_token
+import settings
 import schedule,time,threading
 import datetime
 import random
@@ -114,11 +116,12 @@ class BotCommands:
             "set_adult_img": self.handle_set_adult_img,
             "set_img": self.handle_set_img,
             "set_image": self.handle_set_img,
-            "set_saga_active": self.handle_set_saga_active_admin, # DEBUG ONLY
             "set_pg_img": self.handle_set_pg_img,
             "end_faction_season": self.handle_end_faction_season,
         }
         self.comandi_generici = {
+            "/profilo": self.handle_info,
+            "!profilo": self.handle_info,
             "!dona": self.handle_dona,
             "/dona": self.handle_dona,
             "/me": self.handle_me,
@@ -127,6 +130,8 @@ class BotCommands:
             "!livell": self.handle_livell,
             "!inventario": self.handle_inventario,
             "/inventario": self.handle_inventario,
+            "!equip": self.handle_equip,
+            "/equip": self.handle_equip,
             "!negozio_pozioni": self.handle_negozio_pozioni,
             "/negozio_pozioni": self.handle_negozio_pozioni,
             "!pass": self.handle_pass,
@@ -134,7 +139,6 @@ class BotCommands:
             "!saga": self.handle_saga,
             "/saga": self.handle_saga,
             "/cresci": self.handle_cresci,
-            "/reset_me": self.handle_reset_me,
             "/evoca": self.handle_evoca,
             "/scambia_sfera": self.handle_scambia_sfera,
             "/mercato": self.handle_mercato,
@@ -155,8 +159,23 @@ class BotCommands:
             "!fazioni": self.handle_fazioni,
             "/fazione": self.handle_fazione,
             "!fazione": self.handle_fazione,
+            "🚩 Fazione": self.handle_fazione,
             "/classifica_fazioni": self.handle_classifica_fazioni,
             "!classifica_fazioni": self.handle_classifica_fazioni,
+            "/crea_fazione": self.handle_crea_fazione,
+            "/abbandona_fazione": self.handle_abbandona_fazione,
+            "/kick_fazione": self.handle_kick_fazione,
+            "/set_img_fazione": self.handle_set_img_fazione,
+            "/desc_fazione": self.handle_desc_fazione,
+            "/impostazioni_fazione": self.handle_impostazioni_fazione,
+            "/set_fazione_livello": self.handle_set_fazione_livello,
+            "/pannel": self.handle_web_panel_notice,
+            "!pannel": self.handle_web_panel_notice,
+            "/panel": self.handle_web_panel_notice,
+            "!panel": self.handle_web_panel_notice,
+            "/web": self.handle_web_menu,
+            "!web": self.handle_web_menu,
+            "🌐 pannello web": self.handle_web_panel_notice,
         }
         
         self.target_id = message.chat.id
@@ -315,14 +334,22 @@ class BotCommands:
                 types.InlineKeyboardButton("✨ Attacco Speciale (60 Aura)", callback_data=f"raid_spc_{raid.id}")
             )
 
-            # Send Message (Image or Text)
+            # Send Message (Image or Generated PNG fallback)
+            sent_msg = None
             if boss.image_url:
                 try:
                     sent_msg = self.bot.send_photo(Tecnologia_GRUPPO, boss.image_url, caption=msg_text, parse_mode='Markdown', reply_markup=markup)
-                except:
+                except Exception:
+                    sent_msg = None
+            if sent_msg is None:
+                try:
+                    import io
+                    from mob_images import generate_mob_png_bytes
+                    buf = io.BytesIO(generate_mob_png_bytes(boss.nome, boss.nome))
+                    buf.name = "boss.png"
+                    sent_msg = self.bot.send_photo(Tecnologia_GRUPPO, buf, caption=msg_text, parse_mode='Markdown', reply_markup=markup)
+                except Exception:
                     sent_msg = self.bot.send_message(Tecnologia_GRUPPO, msg_text, parse_mode='Markdown', reply_markup=markup)
-            else:
-                sent_msg = self.bot.send_message(Tecnologia_GRUPPO, msg_text, parse_mode='Markdown', reply_markup=markup)
 
             # Save Message ID
             raid.message_id = sent_msg.message_id
@@ -1240,18 +1267,300 @@ class BotCommands:
         finally:
             session.close()
 
-    def handle_info(self, call=None):
+    POTION_CONFIG = {
+        "hp_pp": {"name": "Pozione Rigenerante Piccola", "label": "❤️PP", "stat": "hp", "pct": 0.25, "size": "Piccola", "desc": "+25% Vita"},
+        "hp_pm": {"name": "Pozione Rigenerante Media", "label": "❤️PM", "stat": "hp", "pct": 0.50, "size": "Media", "desc": "+50% Vita"},
+        "hp_pg": {"name": "Pozione Rigenerante Grande", "label": "❤️PG", "stat": "hp", "pct": 0.75, "size": "Grande", "desc": "+75% Vita"},
+        "hp_pc": {"name": "Pozione Rigenerante Enorme", "alt_names": ["Pozione Rigenerante Colossale"], "label": "❤️PC", "stat": "hp", "pct": 1.00, "size": "Enorme", "desc": "+100% Vita"},
+        
+        "au_pp": {"name": "Pozione Aura Piccola", "label": "💙PP", "stat": "aura", "pct": 0.25, "size": "Piccola", "desc": "+25% Aura"},
+        "au_pm": {"name": "Pozione Aura Media", "label": "💙PM", "stat": "aura", "pct": 0.50, "size": "Media", "desc": "+50% Aura"},
+        "au_pg": {"name": "Pozione Aura Grande", "label": "💙PG", "stat": "aura", "pct": 0.75, "size": "Grande", "desc": "+75% Aura"},
+        "au_pc": {"name": "Pozione Aura Enorme", "alt_names": ["Pozione Aura Colossale"], "label": "💙PC", "stat": "aura", "pct": 1.00, "size": "Enorme", "desc": "+100% Aura"},
+        
+        "elisir": {"name": "Elisir", "alt_names": ["Fagiolo Senzu", "Fagioli Senzu"], "label": "✨ Elisir", "stat": "both", "pct": 1.00, "size": "Elisir", "desc": "+100% Vita & Aura"},
+    }
+
+    def _get_potions_counts(self, user_id):
+        """Conta le pozioni attualmente possedute dal giocatore."""
+        session = Database().Session()
+        try:
+            items = session.query(Collezionabili).filter_by(id_telegram=str(user_id), data_utilizzo=None).all()
+            inventory = {}
+            for it in items:
+                name = (it.oggetto or "").strip()
+                qty = it.quantita if it.quantita is not None else 1
+                inventory[name] = inventory.get(name, 0) + qty
+            
+            counts = {}
+            for p_key, cfg in self.POTION_CONFIG.items():
+                tot = inventory.get(cfg["name"], 0)
+                for alt in cfg.get("alt_names", []):
+                    tot += inventory.get(alt, 0)
+                counts[p_key] = tot
+            return counts
+        finally:
+            session.close()
+
+    def _build_potions_markup(self, utente):
+        """Costruisce la tastiera rapida pozioni stile aROMA con scorte in tempo reale e tasti acquisto."""
+        counts = self._get_potions_counts(utente.id_telegram)
+        markup = types.InlineKeyboardMarkup()
+        
+        # Riga 1: ❤️PP (x) | 🛒 | 💙PP (y) | 🛒
+        markup.row(
+            types.InlineKeyboardButton(f"❤️PP ({counts['hp_pp']})", callback_data="drink_hp_pp"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_hp_pp"),
+            types.InlineKeyboardButton(f"💙PP ({counts['au_pp']})", callback_data="drink_au_pp"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_au_pp")
+        )
+        # Riga 2: ❤️PM (x) | 🛒 | 💙PM (y) | 🛒
+        markup.row(
+            types.InlineKeyboardButton(f"❤️PM ({counts['hp_pm']})", callback_data="drink_hp_pm"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_hp_pm"),
+            types.InlineKeyboardButton(f"💙PM ({counts['au_pm']})", callback_data="drink_au_pm"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_au_pm")
+        )
+        # Riga 3: ❤️PG (x) | 🛒 | 💙PG (y) | 🛒
+        markup.row(
+            types.InlineKeyboardButton(f"❤️PG ({counts['hp_pg']})", callback_data="drink_hp_pg"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_hp_pg"),
+            types.InlineKeyboardButton(f"💙PG ({counts['au_pg']})", callback_data="drink_au_pg"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_au_pg")
+        )
+        # Riga 4: ❤️PC (x) | 🛒 | 💙PC (y) | 🛒
+        markup.row(
+            types.InlineKeyboardButton(f"❤️PC ({counts['hp_pc']})", callback_data="drink_hp_pc"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_hp_pc"),
+            types.InlineKeyboardButton(f"💙PC ({counts['au_pc']})", callback_data="drink_au_pc"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_au_pc")
+        )
+        # Riga 5: ✨ Elisir (z) | 🛒
+        markup.row(
+            types.InlineKeyboardButton(f"✨ Elisir ({counts['elisir']})", callback_data="drink_elisir"),
+            types.InlineKeyboardButton("🛒", callback_data="buy_elisir")
+        )
+        # Riga 6: 🔄 Aggiorna | ⬅️ Profilo
+        markup.row(
+            types.InlineKeyboardButton("🔄 Aggiorna", callback_data="web_pozioni"),
+            types.InlineKeyboardButton("⬅️ Profilo", callback_data="profilo_refresh")
+        )
+        return markup
+
+    def handle_quick_potions(self, call=None):
+        """Apre il pannello rapido delle pozioni direttamente sul profilo PG."""
+        utente = Utente().getUtente(self.chatid)
+        if not utente:
+            if call:
+                try: self.bot.answer_callback_query(call.id, "Utente non trovato.")
+                except: pass
+            return
+        markup = self._build_potions_markup(utente)
+        self.handle_info(call=call, markup=markup)
+        if call:
+            try: self.bot.answer_callback_query(call.id, "🧪 Menu Pozioni Rapido aperto!")
+            except: pass
+
+    def handle_quick_drink(self, p_key, call):
+        """Bevi rapidamente una pozione rigenerando Vita o Aura in percentuale."""
+        cfg = self.POTION_CONFIG.get(p_key)
+        if not cfg:
+            try: self.bot.answer_callback_query(call.id, "Pozione sconosciuta.")
+            except: pass
+            return
+
+        session = Database().Session()
+        try:
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente:
+                self.bot.answer_callback_query(call.id, "Utente non trovato.")
+                return
+
+            max_hp = 50 + ((utente.stat_vita or 0) * 10)
+            max_aura = 60 + ((utente.stat_aura or 0) * 5)
+            curr_hp = utente.vita if utente.vita is not None else 50
+            curr_aura = utente.aura if utente.aura is not None else 60
+
+            # Controllo se la statistica è già al massimo
+            if cfg["stat"] == "hp" and curr_hp >= max_hp:
+                self.bot.answer_callback_query(call.id, "❤️ La tua Vita è già al massimo!", show_alert=False)
+                return
+            if cfg["stat"] == "aura" and curr_aura >= max_aura:
+                self.bot.answer_callback_query(call.id, "💙 La tua Aura è già al massimo!", show_alert=False)
+                return
+            if cfg["stat"] == "both" and curr_hp >= max_hp and curr_aura >= max_aura:
+                self.bot.answer_callback_query(call.id, "✨ Vita e Aura sono già al massimo!", show_alert=False)
+                return
+
+            # Cerca l'oggetto nell'inventario
+            item_names = [cfg["name"]] + cfg.get("alt_names", [])
+            item = session.query(Collezionabili).filter(
+                Collezionabili.id_telegram == str(self.chatid),
+                Collezionabili.oggetto.in_(item_names),
+                Collezionabili.data_utilizzo == None
+            ).first()
+
+            if not item or (item.quantita is not None and item.quantita <= 0):
+                costo_preview = 400 + ((utente.livello or 1) * 30) if cfg.get("size") == "Elisir" else self._get_potion_price(cfg.get("size", "Piccola"), utente.livello or 1)
+                self.bot.answer_callback_query(call.id, f"❌ Non hai {cfg['label']}!\nTocca 🛒 per acquistarla ({costo_preview} fagioli).", show_alert=True)
+                return
+
+            # Consuma la pozione
+            if (item.quantita or 1) > 1:
+                item.quantita -= 1
+            else:
+                item.data_utilizzo = datetime.datetime.now()
+
+            # Applica effetto
+            pct = cfg["pct"]
+            if cfg["stat"] == "hp":
+                heal = max(1, int(max_hp * pct))
+                utente.vita = min(max_hp, curr_hp + heal)
+            elif cfg["stat"] == "aura":
+                restore = max(1, int(max_aura * pct))
+                utente.aura = min(max_aura, curr_aura + restore)
+            elif cfg["stat"] == "both":
+                utente.vita = max_hp
+                utente.aura = max_aura
+
+            session.commit()
+
+            toast = f"🧪 Hai bevuto {cfg['label']} ({cfg['desc']})!\n❤️ Vita: {utente.vita}/{max_hp} | 💙 Aura: {utente.aura}/{max_aura}"
+            try: self.bot.answer_callback_query(call.id, toast, show_alert=False)
+            except: pass
+
+            self.handle_info(call=call, markup=self._build_potions_markup(utente))
+        except Exception as e:
+            session.rollback()
+            print(f"Error in handle_quick_drink: {e}")
+            try: self.bot.answer_callback_query(call.id, "Errore tecnico durante l'uso.")
+            except: pass
+        finally:
+            session.close()
+
+    def handle_quick_buy(self, p_key, call):
+        """Acquista al volo 1x pozione dal carrello detraendo Fagioli Zen."""
+        cfg = self.POTION_CONFIG.get(p_key)
+        if not cfg:
+            try: self.bot.answer_callback_query(call.id, "Pozione sconosciuta.")
+            except: pass
+            return
+
+        session = Database().Session()
+        oggi = datetime.date.today()
+        try:
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente:
+                self.bot.answer_callback_query(call.id, "Utente non trovato.")
+                return
+
+            lv = utente.livello or 1
+            size = cfg.get("size", "Piccola")
+            if size == "Elisir":
+                costo = 400 + (lv * 30)
+            else:
+                costo = self._get_potion_price(size, lv)
+
+            points = utente.points or 0
+            if points < costo:
+                self.bot.answer_callback_query(call.id, f"❌ Fagioli Zen insufficienti!\nTi servono {costo} fagioli (Ne hai {points}).", show_alert=True)
+                return
+
+            full_potion_name = cfg["name"]
+            daily_shop = session.query(DailyShop).filter_by(id_utente=0, data=oggi, tipo_pozione=full_potion_name).first()
+            if not daily_shop:
+                daily_shop = DailyShop(id_utente=0, data=oggi, tipo_pozione=full_potion_name, pozioni_rimanenti=10)
+                session.add(daily_shop)
+                session.commit()
+
+            if daily_shop.pozioni_rimanenti <= 0:
+                self.bot.answer_callback_query(call.id, f"⛔️ Scorte esaurite per oggi per {full_potion_name}!", show_alert=True)
+                return
+
+            # Scala monete e scorta
+            utente.points = points - costo
+            daily_shop.pozioni_rimanenti -= 1
+
+            # Aggiungi a inventario
+            existing = session.query(Collezionabili).filter_by(
+                id_telegram=str(self.chatid),
+                oggetto=full_potion_name,
+                data_utilizzo=None
+            ).first()
+
+            if existing:
+                existing.quantita = (existing.quantita or 1) + 1
+            else:
+                new_item = Collezionabili(
+                    id_telegram=str(self.chatid),
+                    oggetto=full_potion_name,
+                    quantita=1,
+                    data_acquisizione=datetime.datetime.now()
+                )
+                session.add(new_item)
+
+            session.commit()
+
+            toast = f"🛒 Acquistata 1x {cfg['label']}!\n💰 -{costo} Fagioli (Rimanenti: {utente.points})"
+            try: self.bot.answer_callback_query(call.id, toast, show_alert=False)
+            except: pass
+
+            self.handle_info(call=call, markup=self._build_potions_markup(utente))
+        except Exception as e:
+            session.rollback()
+            print(f"Error in handle_quick_buy: {e}")
+            try: self.bot.answer_callback_query(call.id, "Errore tecnico durante l'acquisto.")
+            except: pass
+        finally:
+            session.close()
+
+    def _build_profile_markup(self, utente):
+        """Costruisce la tastiera interattiva completa del profilo (stile aROMA) con tasto Web Panel."""
+        markup = types.InlineKeyboardMarkup()
+        markup.row(types.InlineKeyboardButton("🧪 Pozioni", callback_data="web_pozioni"))
+        
+        rest_label = "☀️ Esci dalla Kame House" if getattr(utente, "is_resting", False) else "🛏️ Riposa nella Kamehouse"
+        markup.row(types.InlineKeyboardButton(rest_label, callback_data="web_riposa"))
+        
+        markup.row(types.InlineKeyboardButton("🔄 Aggiorna", callback_data="profilo_refresh"))
+        markup.row(
+            types.InlineKeyboardButton("📊 Statistiche", callback_data="stat_menu"),
+            types.InlineKeyboardButton("🎒 Equip", callback_data="web_equip")
+        )
+        markup.row(types.InlineKeyboardButton("❌ Chiudi", callback_data="web_close"))
+        markup.row(
+            types.InlineKeyboardButton("🏆 Titoli", callback_data="web_titoli"),
+            types.InlineKeyboardButton("🎭 Skin", callback_data="web_skin")
+        )
+        markup.row(types.InlineKeyboardButton("🔥 Trasformazione", callback_data="trans_menu"))
+        
+        can_grow, _ = utente.verifica_crescita()
+        if can_grow:
+            markup.row(types.InlineKeyboardButton("🌟 CRESCI (Disponibile!)", callback_data="trigger_growth"))
+            
+        # Collegamento al pannello Web personale (permanente)
+        token, _ = generate_panel_token(utente.id_telegram)
+        base_url = getattr(settings, "WEB_BASE_URL", "http://localhost:5000")
+        panel_url = f"{base_url}/panel?user_id={utente.id_telegram}&token={token}"
+        
+        if base_url.startswith("https://"):
+            markup.row(types.InlineKeyboardButton("🌐 Accedi al pannello Dragon Ball", url=panel_url))
+        else:
+            markup.row(types.InlineKeyboardButton("🌐 Accedi al pannello Dragon Ball ↗", callback_data="web_panel_open"))
+            
+        return markup
+
+    def handle_info(self, call=None, markup=None):
         try:
             utente = Utente().getUtente(self.chatid)
+            if not utente:
+                if call: self.bot.answer_callback_query(call.id, "Utente non trovato.")
+                else: self.bot.reply_to(self.message, "Utente non trovato.")
+                return
+
             msg, img_url = Utente().get_visual_status(utente)
-            
-            markup = types.InlineKeyboardMarkup()
-            markup.add(types.InlineKeyboardButton("📊 ALLOCAZIONE STATISTICHE", callback_data="stat_menu"))
-            markup.add(types.InlineKeyboardButton("🔥 TRASFORMAZIONI", callback_data="trans_menu"))
-            
-            can_grow, _ = utente.verifica_crescita()
-            if can_grow:
-                markup.add(types.InlineKeyboardButton("🌟 CRESCI (Disponibile!)", callback_data="trigger_growth"))
+            if markup is None:
+                markup = self._build_profile_markup(utente)
             
             if call:
                 # Refresh by editing
@@ -1415,6 +1724,9 @@ class BotCommands:
             nuovo_utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
             self.bot.send_message(self.target_id, "Menu Aggiornato", reply_markup=Database().startMarkup(nuovo_utente))
             
+            # Hook: Inactivity Cleanup (once a day per user is enough)
+            self.clean_inactive_factions()
+            
         except Exception as e:
             session.rollback()
             print(f"Error in handle_daily: {e}")
@@ -1426,15 +1738,92 @@ class BotCommands:
         utente = Utente().getUtente(self.chatid)
         self.bot.reply_to(self.message, "Torna al menu principale", reply_markup=Database().startMarkup(utente))
 
+    def handle_equip(self):
+        session = Database().Session()
+        try:
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente:
+                self.bot.reply_to(self.message, "Utente non trovato. Usa /start.")
+                return
+
+            all_eq = session.query(UserEquipment).filter_by(user_id=self.chatid).all()
+            equipped = {e.slot: e for e in all_eq if e.is_equipped}
+
+            def _slot_line(emoji, label, slot_key):
+                item = equipped.get(slot_key)
+                if item:
+                    return f"[{emoji} {label:<10}] ⚪ {item.name} [{item.rarity}]"
+                return f"[{emoji} {label:<10}] ⚫ ---"
+
+            res = sum((e.bonus_resistenza or 0) for e in equipped.values())
+            crit = sum((e.bonus_crit or 0) for e in equipped.values())
+            atk = sum((e.bonus_danno or 0) for e in equipped.values())
+            vel = sum((e.bonus_velocita or 0) for e in equipped.values())
+            hp_b = sum((e.bonus_vita or 0) * 10 for e in equipped.values())
+            ki_b = sum((e.bonus_aura or 0) * 5 for e in equipped.values())
+
+            head_icon = "🕶️" if "accessorio" in equipped else "👑"
+            hand_icon = "🥊" if "polsini" in equipped else "⚔️"
+            body_icon = "👕" if "maglietta" in equipped else "│"
+            armor_icon = "🥋" if "armatura" in equipped else "🔗"
+            boot_icon = "🥾" if "stivali" in equipped else "👟"
+
+            nome_disp = utente.username or utente.nome or "Guerriero"
+            lv = utente.livello or 1
+
+            lines = [
+                "╔══════════════════════════════╗",
+                f"🥋 {nome_disp} | Lv {lv}",
+                "╠══════════════════════════════╣",
+                "",
+                f"        {head_icon}",
+                "        O",
+                f"    💪 /{body_icon}\\ {hand_icon}",
+                "        |",
+                f"        {armor_icon}",
+                "       / \\",
+                f"      {boot_icon} {boot_icon}",
+                "",
+                _slot_line("🕶️", "TESTA", "accessorio"),
+                _slot_line("👕", "MAGLIETTA", "maglietta"),
+                _slot_line("🥋", "ARMATURA", "armatura"),
+                _slot_line("🥊", "POLSINI", "polsini"),
+                _slot_line("🥾", "STIVALI", "stivali"),
+                "",
+                "══════ TOTALE BONUS ══════",
+                f"🛡️ Res: +{res:<4} 💥 Crit: +{crit}%",
+                f"⚔️ Atk: +{atk:<4} ⚡ Vel: +{vel}",
+                f"❤️ HP: +{hp_b:<5} 💙 Ki: +{ki_b}",
+                "╠══════════════════════════════╣",
+                f"📦 Zaino: {len(all_eq)} item   ⚔️ Equip: {len(equipped)} / 5",
+                "╚══════════════════════════════╝"
+            ]
+            msg_text = "```\n" + "\n".join(lines) + "\n```"
+
+            markup = types.InlineKeyboardMarkup()
+            try:
+                token = generate_panel_token(self.chatid)
+                base_url = getattr(settings, "WEB_BASE_URL", "http://localhost:5000")
+                eq_url = f"{base_url}/panel?user_id={self.chatid}&token={token}&tab=equipaggiamento"
+                markup.row(types.InlineKeyboardButton("⚒️ Gestisci dal Pannello", url=eq_url))
+            except Exception:
+                pass
+            markup.row(types.InlineKeyboardButton("🔄 Aggiorna Equip", callback_data="web_equip"))
+
+            self.bot.send_message(self.message.chat.id, msg_text, parse_mode='Markdown', reply_markup=markup)
+        except Exception as e:
+            print(f"Error handle_equip: {e}")
+            self.bot.reply_to(self.message, "Errore caricamento equipaggiamento.")
+        finally:
+            session.close()
+
     def handle_inventario(self):
         inventario = Collezionabili().getInventarioUtente(self.chatid)
         msg = "🎒 Inventario 🎒\n\n"
         if inventario:
             for oggetto in inventario:
-                if oggetto.oggetto not in ['TNT']:
-                    if "Sfera del Drago" in oggetto.oggetto:
-                        icon = "🐉"
-                    elif oggetto.oggetto == "Nitro":
+                if oggetto.oggetto not in ['TNT'] and "Sfera del Drago" not in oggetto.oggetto:
+                    if oggetto.oggetto == "Nitro":
                         icon = "🚀"
                     elif oggetto.oggetto == "Cassa":
                         icon = "📦"
@@ -1466,30 +1855,6 @@ class BotCommands:
         if reply_markup:
             self.bot.send_message(self.target_id, "Scegli cosa fare dal menu sopra.", reply_markup=keyboard)
         
-        # Display Dragon Ball Stickers
-        if inventario:
-            try:
-                for oggetto in inventario:
-                    if 'La Sfera del Drago' in oggetto.oggetto:
-                        # Extract info
-                        # Format example: "La Sfera del Drago Shenron 4 stelle"
-                        match = re.search(r'La Sfera del Drago (\w+) (\d+)', oggetto.oggetto)
-                        if match:
-                            drago_type = match.group(1) # Shenron or Porunga
-                            star_num = match.group(2)
-                            
-                            # Handle filename mapping (Fixing typo "Shernon" in files)
-                            file_prefix = "Shernon" if drago_type == "Shenron" else drago_type
-                            filename = f"Stickers/{file_prefix}_{star_num}.webp"
-                            
-                            try:
-                                with open(filename, 'rb') as sticker:
-                                    self.bot.send_sticker(self.target_id, sticker)
-                            except Exception as e:
-                                print(f"Sticker not found: {filename} - {e}")
-            except Exception as e:
-                print(f"Error displaying stickers: {e}")
-        
         # Check for Dragon Balls
         can_summon_shenron = Collezionabili().checkShenron(self.chatid)
         can_summon_porunga = Collezionabili().checkPorunga(self.chatid)
@@ -1518,45 +1883,117 @@ class BotCommands:
         self.bot.reply_to(message, 'Messaggio inviato a tutti gli utenti')
 
     def handle_status(self, call=None):
+        self.handle_info(call=call)
+
+    def handle_web_panel_notice(self, call=None):
+        """Invia l'avviso di accesso al pannello web con link univoco della durata di 10 minuti."""
         utente = Utente().getUtente(self.chatid)
-        msg, img_url = Utente().get_visual_status(utente)
+        if not utente:
+            if call:
+                self.bot.answer_callback_query(call.id, "Utente non registrato!", show_alert=True)
+            else:
+                self.bot.reply_to(self.message, "Utente non registrato.")
+            return
+
+        # Genera il token permanente
+        token, _ = generate_panel_token(self.chatid)
         
+        base_url = getattr(settings, "WEB_BASE_URL", "http://localhost:5000")
+        panel_url = f"{base_url}/panel?user_id={self.chatid}&token={token}"
+        use_webapp = getattr(settings, "WEB_USE_WEBAPP", False)
+
+        is_local = ("localhost" in base_url) or ("127.0.0.1" in base_url)
+
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("📊 ALLOCAZIONE STATISTICHE", callback_data="stat_menu"))
-        markup.row(
-             types.InlineKeyboardButton("🔥 TRASFORMAZIONI", callback_data="trans_menu")
+        if base_url.startswith("https://"):
+            markup.add(types.InlineKeyboardButton("Accedi al pannello Dragon Ball", url=panel_url))
+        elif not is_local:
+            markup.add(types.InlineKeyboardButton("Accedi al pannello Dragon Ball", url=panel_url))
+        else:
+            markup = None
+
+        msg = (
+            "🌐 **Pannello Dragon Ball**\n"
+            "Profilo e statistiche, equipaggiamento, fazione, mercato, dungeon, achievement, saghe e guide.\n"
+            "Il link è personale e permanente: non condividerlo con altri."
         )
-        
-        can_grow, _ = utente.verifica_crescita()
-        if can_grow:
-            markup.add(types.InlineKeyboardButton("🌟 CRESCI (Disponibile!)", callback_data="trigger_growth"))
-        
+
+        if is_local:
+            msg += f"\n\n🔗 **Accedi al tuo pannello:**\n{panel_url}\n\n_(Nota: Telegram non supporta i pulsanti per 'localhost'. Per abilitare il pulsante WebApp, imposta un URL pubblico HTTPS come ngrok o Cloudflare in settings.py)._"
+
+        target_chat = call.message.chat.id if call else self.target_id
         if call:
-            # Refresh by editing
             try:
-                if call.message.content_type == 'photo':
-                    if img_url:
-                        self.bot.edit_message_caption(msg, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
-                    else:
-                        self.bot.send_message(self.target_id, msg, parse_mode='Markdown', reply_markup=markup)
-                    return
-                else:
-                    if not img_url:
-                        self.bot.edit_message_text(msg, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='Markdown')
-                    else:
-                        self.bot.send_photo(self.target_id, img_url, caption=msg, parse_mode='Markdown', reply_markup=markup)
-                    return
+                self.bot.answer_callback_query(call.id)
             except:
                 pass
 
-        if img_url:
-            try:
-                self.bot.send_photo(self.target_id, img_url, caption=msg, parse_mode='Markdown', reply_markup=markup)
-            except Exception as e:
-                print(f"Error sending photo in handle_status: {e}")
-                self.bot.send_message(self.target_id, msg, parse_mode='Markdown', reply_markup=markup)
+        try:
+            if call:
+                self.bot.send_message(target_chat, msg, parse_mode="Markdown", reply_markup=markup)
+            else:
+                self.bot.reply_to(self.message, msg, parse_mode="Markdown", reply_markup=markup)
+        except Exception as e:
+            # Fallback sicuro nel caso in cui Telegram rifiuti l'URL del pulsante
+            fallback_msg = (
+                "🌐 **Pannello Dragon Ball**\n"
+                "Profilo e statistiche, equipaggiamento, fazione, mercato, dungeon, achievement, saghe e guide.\n"
+                "Il link è personale e vale 10 minuti: non condividerlo.\n\n"
+                f"🔗 **Accedi al tuo pannello:**\n{panel_url}"
+            )
+            self.bot.send_message(target_chat, fallback_msg, parse_mode="Markdown")
+
+    def handle_web_menu(self, call=None):
+        """Mostra il menu interattivo con pulsanti rapidi e tasto per il pannello web."""
+        utente = Utente().getUtente(self.chatid)
+        if not utente:
+            self.bot.reply_to(self.message, "Utente non registrato.")
+            return
+
+        nome_display = utente.nome if utente.username is None else utente.username
+        max_vita = 50 + ((utente.stat_vita or 0) * 10)
+        max_aura = 60 + ((utente.stat_aura or 0) * 5)
+        curr_vita = utente.vita if utente.vita is not None else 50
+        curr_aura = utente.aura if utente.aura is not None else 60
+
+        msg = f"🎮 **Pannello Rapido di {nome_display}** (Lv. {utente.livello})\n"
+        msg += f"❤️ Vita: {curr_vita}/{max_vita} | ⚡ Aura: {curr_aura}/{max_aura}\n"
+        msg += f"🫘 Fagioli: {utente.points or 0} | 💤 Riposo: {'Sì' if utente.is_resting else 'No'}\n\n"
+        msg += "Scegli un'opzione o apri la dashboard web completa:"
+
+        # Genera link web app permanente per il pulsante
+        token, _ = generate_panel_token(self.chatid)
+        base_url = getattr(settings, "WEB_BASE_URL", "http://localhost:5000")
+        panel_url = f"{base_url}/panel?user_id={self.chatid}&token={token}"
+
+        markup = types.InlineKeyboardMarkup()
+        markup.row(types.InlineKeyboardButton("🧪 Pozioni", callback_data="web_pozioni"))
+        markup.row(types.InlineKeyboardButton("🛏️ Riposa nella Kamehouse", callback_data="web_riposa"))
+        markup.row(types.InlineKeyboardButton("🔄 Aggiorna", callback_data="web_refresh"))
+        markup.row(
+            types.InlineKeyboardButton("📊 Statistiche", callback_data="stat_menu"),
+            types.InlineKeyboardButton("🎒 Equip", callback_data="web_equip")
+        )
+        markup.row(types.InlineKeyboardButton("❌ Chiudi", callback_data="web_close"))
+        markup.row(
+            types.InlineKeyboardButton("🏆 Titoli", callback_data="web_titoli"),
+            types.InlineKeyboardButton("🎭 Skin", callback_data="web_skin")
+        )
+        markup.row(types.InlineKeyboardButton("🔥 Trasformazione", callback_data="trans_menu"))
+        if base_url.startswith("https://"):
+            markup.row(types.InlineKeyboardButton("🌐 Accedi al pannello Dragon Ball", url=panel_url))
         else:
-            self.bot.send_message(self.target_id, msg, parse_mode='Markdown', reply_markup=markup)
+            markup.row(types.InlineKeyboardButton("🌐 Accedi al pannello Dragon Ball ↗", callback_data="web_panel_open"))
+
+        target_chat = call.message.chat.id if call else self.target_id
+        if call:
+            try:
+                self.bot.edit_message_text(msg, target_chat, call.message.message_id, parse_mode="Markdown", reply_markup=markup)
+                self.bot.answer_callback_query(call.id)
+            except Exception:
+                self.bot.send_message(target_chat, msg, parse_mode="Markdown", reply_markup=markup)
+        else:
+            self.bot.reply_to(self.message, msg, parse_mode="Markdown", reply_markup=markup)
 
     def handle_fazioni(self):
         from model import Fazione
@@ -1570,17 +2007,33 @@ class BotCommands:
                 self.bot.reply_to(self.message, "Nessuna fazione disponibile al momento.")
                 return
 
-            msg = "🚩 **SCEGLI LA TUA FAZIONE** 🚩\n\nAttenzione: La scelta della fazione è permanente per l'intera durata della stagione!\n\n"
+            msg = "🚩 **LISTA FAZIONI** 🚩\n\nAttenzione: La scelta della fazione è permanente per l'intera durata della stagione!\n\n"
             
             markup = types.InlineKeyboardMarkup()
             for f in fazioni:
-                msg += f"🏅 **{f.nome}**\n_{f.descrizione}_\n\n"
-                # Solo se l'utente non ha una fazione
+                # Conta membri attuali
+                count = session.query(Utente).filter_by(id_fazione=f.id).count()
+                capacity_str = f"({count}/{f.max_members})"
+                
+                msg += f"🏅 **{f.nome}** {capacity_str}\n"
+                if f.req_livello > 1:
+                    msg += f"📊 Requisito: Lv. {f.req_livello}\n"
+                msg += f"_{f.descrizione}_\n\n"
+                
+                # Regole per mostrare il pulsante "Unisciti"
                 if not utente.id_fazione:
-                    markup.add(types.InlineKeyboardButton(f"Unisciti a {f.nome}", callback_data=f"join_fazione_{f.id}"))
+                    # Se la fazione è chiusa e non è una di quelle base, serve un invito (per ora gestiamo solo l'adesione se aperta o base)
+                    can_join_visually = f.is_open or not f.is_custom
+                    if can_join_visually and count < f.max_members:
+                        markup.add(types.InlineKeyboardButton(f"Unisciti a {f.nome}", callback_data=f"join_fazione_{f.id}"))
             
+            
+            if not utente.id_fazione:
+                msg += "\n💰 Puoi creare la tua fazione personalizzata (50 membri max) per **100.000 Fagioli**."
+                markup.add(types.InlineKeyboardButton("➕ Crea Fazione", callback_data="faz_crea_info"))
+
             if utente.id_fazione:
-                fazione_attuale = session.query(Fazione).get(utente.id_fazione)
+                fazione_attuale = session.get(Fazione, utente.id_fazione)
                 msg += f"✅ Sei già membro di: **{fazione_attuale.nome}**\nUsa /fazione per i dettagli."
                 self.bot.reply_to(self.message, msg, parse_mode='Markdown')
             else:
@@ -1594,24 +2047,56 @@ class BotCommands:
         try:
             utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
             if not utente or not utente.id_fazione:
-                self.bot.reply_to(self.message, "Non fai parte di nessuna fazione. Usa /fazioni per unirti a una!")
+                self.handle_fazioni()
                 return
             
-            fazione = session.query(Fazione).get(utente.id_fazione)
+            fazione = session.get(Fazione, utente.id_fazione)
             
             # Conta membri
             membri = session.query(Utente).filter_by(id_fazione=fazione.id).count()
             
-            msg = f"🚩 **{fazione.nome.upper()}** 🚩\n\n"
-            msg += f"_{fazione.descrizione}_\n\n"
-            msg += f"🏆 Punteggio Fazione: **{fazione.punteggio}**\n"
-            msg += f"👥 Membri Totali: **{membri}**\n\n"
-            msg += "Combatti nei Raid e nei Dungeon o fai salire di livello il tuo pg per accumulare punti per la tua fazione!"
+            # Layout Premium (stile PG)
+            msg = f"🚩 **{fazione.nome.upper()}** 🚩\n"
+            msg += "╔" + "═" * 15 + "╗\n"
+            msg += f"  _{fazione.descrizione}_\n"
+            msg += "╚" + "═" * 15 + "╝\n\n"
             
-            if fazione.link_immagine:
-                self.bot.send_photo(self.target_id, fazione.link_immagine, caption=msg, parse_mode='Markdown')
+            msg += f"🏆 Punteggio: **{fazione.punteggio}**\n"
+            msg += f"👥 Membri: **{membri}/{fazione.max_members}**\n"
+            if fazione.req_livello > 1:
+                msg += f"📊 Requisito: **Lv. {fazione.req_livello}**\n"
+            
+            msg += f"\n🔓 Stato: **{'Aperta' if fazione.is_open else 'Privata'}**\n\n"
+            msg += "✨ *Combatti nei Raid e Dungeon per la gloria della tua fazione!*"
+            
+            # Immagine di fallback se manca
+            img_url = fazione.link_immagine if fazione.link_immagine else "https://i.imgur.com/M6X8jW0.png" # Banner di default
+            
+            markup = types.InlineKeyboardMarkup()
+            markup.row(
+                types.InlineKeyboardButton("📋 Lista Fazioni", callback_data="faz_lista"),
+                types.InlineKeyboardButton("🏆 Classifica", callback_data="faz_classifica")
+            )
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if is_admin or is_leader:
+                markup.row(
+                    types.InlineKeyboardButton("⚙️ Impostazioni", callback_data="faz_settings"),
+                    types.InlineKeyboardButton("🛠️ Gestione", callback_data="faz_gestione_info")
+                )
+            
+            markup.row(types.InlineKeyboardButton("🏳️ Abbandona Fazione", callback_data="faz_abbandona_info"))
+
+            if img_url:
+                try:
+                    self.bot.send_photo(self.target_id, img_url, caption=msg, reply_markup=markup, parse_mode='Markdown')
+                except Exception as e:
+                    print(f"Error sending faction image: {e}")
+                    self.bot.reply_to(self.message, msg, reply_markup=markup, parse_mode='Markdown')
             else:
-                self.bot.reply_to(self.message, msg, parse_mode='Markdown')
+                self.bot.reply_to(self.message, msg, reply_markup=markup, parse_mode='Markdown')
         finally:
             session.close()
 
@@ -1630,6 +2115,318 @@ class BotCommands:
                 msg += f"{medaglia} **{f.nome}**: {f.punteggio} Punti\n"
                 
             self.bot.reply_to(self.message, msg, parse_mode='Markdown')
+        finally:
+            session.close()
+
+    def handle_crea_fazione(self):
+        # /crea_fazione Nome
+        parts = self.message.text.split()
+        if len(parts) < 2:
+            self.bot.reply_to(self.message, "⚠️ Inserisci un nome per la fazione! Uso: `/crea_fazione Nome`", parse_mode='Markdown')
+            return
+        
+        nome_fazione = " ".join(parts[1:])
+        if len(nome_fazione) > 32:
+            self.bot.reply_to(self.message, "⚠️ Il nome della fazione non può superare i 32 caratteri.")
+            return
+
+        session = Database().Session()
+        try:
+            from model import Fazione
+            # Check if name exists
+            exists = session.query(Fazione).filter_by(nome=nome_fazione).first()
+            if exists:
+                self.bot.reply_to(self.message, "⚠️ Esiste già una fazione con questo nome!")
+                return
+            
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente: return
+            
+            if utente.id_fazione:
+                self.bot.reply_to(self.message, "⚠️ Fai già parte di una fazione! Devi uscire prima di crearne una nuova.")
+                return
+            
+            # COST: 100.000 Fagioli
+            costo = 100000
+            if utente.points < costo:
+                self.bot.reply_to(self.message, f"⚠️ Non hai abbastanza Fagioli Zen! Crearne una costa **{costo}** 🫘.", parse_mode='Markdown')
+                return
+            
+            # Create Faction
+            nuova_f = Fazione(
+                nome=nome_fazione,
+                descrizione=f"Fazione fondata da {utente.nome}",
+                is_custom=True,
+                creator_id=utente.id_telegram,
+                max_members=50
+            )
+            session.add(nuova_f)
+            session.flush() # Get ID
+            
+            # Deduct points and Join
+            utente.points -= costo
+            utente.id_fazione = nuova_f.id
+            session.commit()
+            
+            self.bot.reply_to(self.message, f"🎉 **FAZIONE CREATA!** 🎉\n\nTi sei unito alla fazione **{nome_fazione}** come Leader!\nOra puoi gestirla con i comandi:\n/desc_fazione\n/set_img_fazione\n/impostazioni_fazione\n/kick_fazione", parse_mode='Markdown')
+        except Exception as e:
+            print(f"Error creating fazione: {e}")
+            session.rollback()
+            self.bot.reply_to(self.message, "Errore durante la creazione della fazione.")
+        finally:
+            session.close()
+
+    def handle_abbandona_fazione(self):
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione:
+                self.bot.reply_to(self.message, "Non fai parte di nessuna fazione!")
+                return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            nome_f = fazione.nome
+            
+            # Se è il leader
+            if fazione.creator_id == utente.id_telegram:
+                # Cerca il membro con il livello più alto
+                successore = session.query(Utente).filter(Utente.id_fazione == fazione.id, Utente.id_telegram != utente.id_telegram).order_by(Utente.livello.desc()).first()
+                
+                if successore:
+                    fazione.creator_id = successore.id_telegram
+                    self.bot.send_message(successore.id_telegram, f"👑 Il leader ha abbandonato la fazione **{nome_f}**. Essendo il membro con il livello più alto, sei stato nominato nuovo Leader!")
+                else:
+                    # Nessun altro membro, sciogli fazione (se custom)
+                    if fazione.is_custom:
+                        session.delete(fazione)
+                        self.bot.reply_to(self.message, f"🏳️ Hai abbandonato la fazione **{nome_f}**. Essendo l'unico membro, la fazione è stata sciolta.")
+                    else:
+                        # Fazione base, non si scioglie
+                        pass
+
+            utente.id_fazione = None
+            session.commit()
+            self.bot.reply_to(self.message, f"🏳️ Hai abbandonato la fazione **{nome_f}**.")
+        except Exception as e:
+            print(f"Error leaving fazione: {e}")
+            session.rollback()
+            self.bot.reply_to(self.message, "Errore durante l'uscita dalla fazione.")
+        finally:
+            session.close()
+
+    def handle_kick_fazione(self):
+        # /kick_fazione @utente
+        parts = self.message.text.split()
+        if len(parts) < 2:
+            self.bot.reply_to(self.message, "⚠️ Specifica l'utente da cacciare! Uso: `/kick_fazione @utente`", parse_mode='Markdown')
+            return
+        
+        target_username = parts[1].replace("@", "")
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione: return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if not is_admin and not is_leader:
+                if not fazione.is_custom:
+                    self.bot.reply_to(self.message, "⚠️ Le Fazioni Base non possono essere modificate dai membri. Solo l'Admin può farlo!")
+                else:
+                    self.bot.reply_to(self.message, "⚠️ Solo il Leader può cacciare i membri!")
+                return
+            
+            target = session.query(Utente).filter_by(username=target_username).first()
+            if not target or target.id_fazione != fazione.id:
+                self.bot.reply_to(self.message, "⚠️ Utente non trovato o non appartiene alla tua fazione.")
+                return
+            
+            if target.id_telegram == utente.id_telegram:
+                self.bot.reply_to(self.message, "⚠️ Non puoi cacciarti da solo! Usa /abbandona_fazione.")
+                return
+            
+            target.id_fazione = None
+            session.commit()
+            self.bot.reply_to(self.message, f"👢 Hai cacciato @{target_username} dalla fazione!")
+            self.bot.send_message(target.id_telegram, f"👢 Sei stato cacciato dalla fazione **{fazione.nome}**.")
+        except Exception as e:
+            print(f"Error kicking from fazione: {e}")
+            session.rollback()
+            self.bot.reply_to(self.message, "Errore durante l'operazione.")
+        finally:
+            session.close()
+
+    def handle_desc_fazione(self):
+        # /desc_fazione Nuova descrizione
+        parts = self.message.text.split()
+        if len(parts) < 2:
+            self.bot.reply_to(self.message, "⚠️ Inserisci la nuova descrizione! Uso: `/desc_fazione Testo...`", parse_mode='Markdown')
+            return
+        
+        new_desc = " ".join(parts[1:])
+        if len(new_desc) > 128:
+            self.bot.reply_to(self.message, "⚠️ La descrizione non può superare i 128 caratteri.")
+            return
+
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione: return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if not is_admin and not is_leader:
+                if not fazione.is_custom:
+                    self.bot.reply_to(self.message, "⚠️ Le Fazioni Base non possono essere modificate dai membri. Solo l'Admin può farlo!")
+                else:
+                    self.bot.reply_to(self.message, "⚠️ Solo il Leader può modificare la fazione!")
+                return
+            
+            fazione.descrizione = new_desc
+            session.commit()
+            self.bot.reply_to(self.message, "📝 Descrizione aggiornata con successo!")
+        finally:
+            session.close()
+
+    def handle_set_img_fazione(self):
+        # /set_img_fazione URL
+        parts = self.message.text.split()
+        if len(parts) < 2:
+            self.bot.reply_to(self.message, "⚠️ Inserisci l'URL dell'immagine! Uso: `/set_img_fazione https://...`", parse_mode='Markdown')
+            return
+        
+        url = parts[1]
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione: return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if not is_admin and not is_leader:
+                if not fazione.is_custom:
+                    self.bot.reply_to(self.message, "⚠️ Le Fazioni Base non possono essere modificate dai membri. Solo l'Admin può farlo!")
+                else:
+                    self.bot.reply_to(self.message, "⚠️ Solo il Leader può modificare la fazione!")
+                return
+            
+            fazione.link_immagine = url
+            session.commit()
+            self.bot.reply_to(self.message, "🖼️ Immagine della fazione aggiornata!")
+        finally:
+            session.close()
+
+    def handle_impostazioni_fazione(self):
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione:
+                self.bot.reply_to(self.message, "Non fai parte di nessuna fazione!")
+                return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if not is_admin and not is_leader:
+                if not fazione.is_custom:
+                    self.bot.reply_to(self.message, "⚠️ Le Fazioni Base non possono essere modificate dai membri. Solo l'Admin può farlo!")
+                else:
+                    self.bot.reply_to(self.message, "⚠️ Solo il Leader può modificare queste impostazioni!")
+                return
+            
+            msg = f"⚙️ **IMPOSTAZIONI FAZIONE: {fazione.nome}** ⚙️\n\n"
+            msg += f"🔓 Stato: {'Aperta ✅' if fazione.is_open else 'Privata 🔒'}\n"
+            msg += f"📊 Livello Minimo: {fazione.req_livello}\n\n"
+            msg += "Scegli cosa modificare:"
+            
+            markup = types.InlineKeyboardMarkup()
+            toggle_text = "Rendi PRIVATA 🔒" if fazione.is_open else "Rendi APERTA ✅"
+            markup.row(types.InlineKeyboardButton(toggle_text, callback_data=f"faz_toggle_open_{fazione.id}"))
+            markup.row(types.InlineKeyboardButton("Set Livello Minimo 📊", callback_data=f"faz_set_lv_{fazione.id}"))
+            
+            self.bot.reply_to(self.message, msg, reply_markup=markup, parse_mode='Markdown')
+        finally:
+            session.close()
+
+    def handle_set_fazione_livello(self):
+        # /set_fazione_livello <numero>
+        parts = self.message.text.split()
+        if len(parts) < 2:
+            self.bot.reply_to(self.message, "⚠️ Specifica il livello minimo! Uso: `/set_fazione_livello 20`", parse_mode='Markdown')
+            return
+        
+        try:
+            nuovo_lv = int(parts[1])
+        except:
+            self.bot.reply_to(self.message, "⚠️ Inserisci un numero valido.")
+            return
+
+        session = Database().Session()
+        try:
+            from model import Fazione
+            utente = session.query(Utente).filter_by(id_telegram=self.chatid).first()
+            if not utente or not utente.id_fazione: return
+            
+            fazione = session.get(Fazione, utente.id_fazione)
+            
+            is_admin = Utente().isAdmin(utente)
+            is_leader = fazione.is_custom and fazione.creator_id == utente.id_telegram
+            
+            if not is_admin and not is_leader:
+                if not fazione.is_custom:
+                    self.bot.reply_to(self.message, "⚠️ Le Fazioni Base non possono essere modificate dai membri. Solo l'Admin può farlo!")
+                else:
+                    self.bot.reply_to(self.message, "⚠️ Solo il Leader può modificare questa impostazione!")
+                return
+            
+            fazione.req_livello = nuovo_lv
+            session.commit()
+            self.bot.reply_to(self.message, f"📊 Livello minimo richiesto impostato a: **{nuovo_lv}**!", parse_mode='Markdown')
+        finally:
+            session.close()
+
+    def clean_inactive_factions(self):
+        """Disbands custom factions where the leader has been inactive for > 30 days."""
+        from datetime import datetime, timedelta
+        session = Database().Session()
+        try:
+            from model import Fazione
+            limit_date = datetime.now() - timedelta(days=30)
+            
+            # Find custom factions
+            fazioni_custom = session.query(Fazione).filter_by(is_custom=True).all()
+            for f in fazioni_custom:
+                leader = session.query(Utente).filter_by(id_telegram=f.creator_id).first()
+                if not leader or (leader.last_active and leader.last_active < limit_date):
+                    nome_f = f.nome
+                    # Free members
+                    members = session.query(Utente).filter_by(id_fazione=f.id).all()
+                    for m in members:
+                        m.id_fazione = None
+                        try:
+                            self.bot.send_message(m.id_telegram, f"🏳️ La fazione **{nome_f}** è stata sciolta a causa dell'inattività prolungata del Leader.")
+                        except: pass
+                    session.delete(f)
+            session.commit()
+        except Exception as e:
+            print(f"Error cleaning inactive factions: {e}")
+            session.rollback()
         finally:
             session.close()
 
@@ -1789,13 +2586,40 @@ class BotCommands:
                 "Saga dei Supereroi": 145
             }
             
-            # Get User Active Saga Override
+            # Get User Active Saga Override & Completed Dungeons
             active_override = None
+            completed_dgs = set()
             if utente.misc_data:
                 try:
                     misc = json.loads(utente.misc_data)
-                    active_override = misc.get("active_saga_override") 
+                    active_override = misc.get("active_saga_override")
+                    completed_dgs = set(misc.get("completed_dungeons", []))
                 except: pass
+
+            saga_prev_dungeon = {
+                "Saga del 21° Torneo Tenkaichi": "pilaf",
+                "Saga del Red Ribbon": "tenkaichi21",
+                "Saga del 22° Torneo Tenkaichi": "red_ribbon",
+                "Saga del Grande Mago Piccolo": "tenkaichi22",
+                "Saga del 23° Torneo Tenkaichi": "piccolo_daimao",
+                "Saga dei Saiyan": "tenkaichi23",
+                "Saga di Freezer": "vegeta",
+                "Saga di Garlic Jr.": "freezer",
+                "Saga degli Androidi": "garlic_jr",
+                "Saga di Cell": "garlic_jr",
+                "Saga del Torneo delle Quattro Galassie": "androidi_cell",
+                "Saga di Majin Bu": "quattro_galassie",
+                "Saga delle Sfere Nere": "majin_bu",
+                "Saga di Baby": "gt_stelle_nere",
+                "Saga di Super 17": "gt_baby",
+                "Saga dei Draghi Malvagi": "gt_super17",
+                "Saga della Battaglia degli Dei": "gt_draghi_malvagi",
+                "Saga della Resurrezione di 'F'": "super_beerus",
+                "Saga dell'Universo 6": "super_golden_f",
+                "Saga di Trunks del Futuro": "super_u6",
+                "Saga della Sopravvivenza dell'Universo": "super_black",
+                "Saga di Broly": "super_top",
+            }
 
             # Sort categories by threshold to ensure correct display order
             categories = sorted(categories, key=lambda c: saga_thresholds.get(c.nome, 999))
@@ -1812,7 +2636,8 @@ class BotCommands:
             first_locked_shown = False
             for cat in categories:
                 threshold = saga_thresholds.get(cat.nome, 999)
-                is_unlocked = utente.livello >= threshold
+                req_prev_dg = saga_prev_dungeon.get(cat.nome)
+                is_unlocked = (utente.livello >= threshold) or (req_prev_dg in completed_dgs)
                 
                 status_icon = "🔒"
                 if is_unlocked:
@@ -2644,7 +3469,40 @@ class BotCommands:
     
     def handle_set_adult_img(self):
         # /set_adult_img <boss_id> <url>
-        self.bot.reply_to(self.message, "Feature 'set_adult_img' temporaneamente disabilitata/WIP.")
+        utente = Utente().getUtente(self.chatid)
+        if not Utente().isAdmin(utente):
+            self.bot.reply_to(self.message, "⚠️ Solo l'Admin può farlo!")
+            return
+
+        parts = self.message.text.split()
+        cmd = parts[0]
+        if len(parts) < 3:
+            self.bot.reply_to(self.message, f"⚠️ Uso: `{cmd} <ID_Livello> <URL>`", parse_mode='Markdown')
+            return
+        
+        try:
+            char_id = int(parts[1])
+            url = parts[2]
+        except:
+            self.bot.reply_to(self.message, "⚠️ ID non valido.")
+            return
+
+        session = Database().Session()
+        try:
+            from model import Livello
+            char_level = session.get(Livello, char_id)
+            if not char_level:
+                self.bot.reply_to(self.message, "⚠️ Personaggio (Livello) non trovato.")
+                return
+            
+            char_level.link_img = url
+            session.commit()
+            self.bot.reply_to(self.message, f"🖼️ Immagine per **{char_level.nome}** aggiornata!")
+        except Exception as e:
+            print(f"Error set_adult_img: {e}")
+            self.bot.reply_to(self.message, "❌ Errore durante l'aggiornamento.")
+        finally:
+            session.close()
 
     def handle_set_img(self):
         # /set_img <boss_id> <url>
@@ -2828,21 +3686,29 @@ class BotCommands:
 def check_season_expiry():
     """Checks if the active season has reached its end date."""
     session = Database().Session()
+    active_season_id = None
     try:
         active_season = session.query(Season).filter_by(active=True).first()
         if active_season and active_season.data_fine:
             if datetime.date.today() >= active_season.data_fine:
-                print(f"Season {active_season.id} expired. Ending it...")
-                process_season_end(active_season)
+                active_season_id = active_season.id
     except Exception as e:
         print(f"Error checking season expiry: {e}")
     finally:
         session.close()
+        
+    if active_season_id:
+        print(f"Season {active_season_id} expired. Ending it...")
+        process_season_end(active_season_id)
 
-def process_season_end(season):
+def process_season_end(season_id):
     """Calculates top players and announces end of season."""
     session = Database().Session()
     try:
+        season = session.query(Season).filter_by(id=season_id).first()
+        if not season:
+            return
+        
         # 1. Fetch Top 3
         top_players = session.query(UserSeasonProgress).filter_by(season_id=season.id).order_by(UserSeasonProgress.season_exp.desc()).limit(3).all()
         
@@ -2939,6 +3805,20 @@ def handle_all_messages(message):
         return
     
     bothandler = BotCommands(message,bot)
+    
+    # Update last_active
+    session = Database().Session()
+    try:
+        from datetime import datetime
+        u = session.query(Utente).filter_by(id_telegram=bothandler.chatid).first()
+        if u:
+            u.last_active = datetime.now()
+            session.commit()
+    except:
+        session.rollback()
+    finally:
+        session.close()
+
     bothandler.handle_all_commands()
 
 # Gestione delle query inline
@@ -2949,6 +3829,130 @@ def handle_inline_buttons(call):
     
     #remove_namegame_{giocoutente.id_telegram}_{giocoutente.piattaforma}_{giocoutente.nome}
     #add_namegame
+    
+    if call.data == "web_panel_open":
+        BotCommands(call.message, bot, user_id=user_id).handle_web_panel_notice(call=call)
+        return
+    
+    elif call.data == "web_pozioni":
+        BotCommands(call.message, bot, user_id=user_id).handle_quick_potions(call=call)
+        return
+
+    elif call.data.startswith("drink_"):
+        p_key = call.data.replace("drink_", "")
+        BotCommands(call.message, bot, user_id=user_id).handle_quick_drink(p_key, call=call)
+        return
+
+    elif call.data.startswith("buy_"):
+        p_key = call.data.replace("buy_", "")
+        BotCommands(call.message, bot, user_id=user_id).handle_quick_buy(p_key, call=call)
+        return
+
+    elif call.data.startswith("start_solo_dungeon_"):
+        dungeon_id = call.data.replace("start_solo_dungeon_", "")
+        from web_panel.auth import get_permanent_user_token
+        tok = get_permanent_user_token(user_id)
+        base_url = getattr(settings, "WEB_BASE_URL", "http://localhost:5000")
+        arena_url = f"{base_url}/panel?user_id={user_id}&token={tok}&tab=arena&dungeon={dungeon_id}"
+
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("▶️ Avvia Dungeon", url=arena_url))
+        try:
+            bot.answer_callback_query(call.id, "▶️ Dungeon avviato!")
+            bot.send_message(call.message.chat.id, "🏰 Dungeon pronto! Clicca per combattere nell'Arena:", reply_markup=markup)
+        except Exception:
+            pass
+        return
+        
+    elif call.data == "web_riposa":
+        session = Database().Session()
+        try:
+            u = session.query(Utente).filter_by(id_telegram=user_id).first()
+            if u:
+                u.is_resting = not bool(u.is_resting)
+                session.commit()
+                status_txt = "in riposo alla Kame House! 💤" if u.is_resting else "uscito dalla Kame House."
+                bot.answer_callback_query(call.id, f"Ora sei {status_txt}", show_alert=True)
+                BotCommands(call.message, bot, user_id=user_id).handle_info(call=call)
+        finally:
+            session.close()
+        return
+        
+    elif call.data in ["web_refresh", "profilo_refresh"]:
+        BotCommands(call.message, bot, user_id=user_id).handle_info(call=call)
+        try: bot.answer_callback_query(call.id, "Profilo aggiornato! 🔄")
+        except: pass
+        return
+        
+    elif call.data == "web_equip":
+        BotCommands(call.message, bot, user_id=user_id).handle_equip()
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        return
+        
+    elif call.data == "web_close":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except:
+            pass
+        return
+        
+    elif call.data == "web_titoli":
+        u = Utente().getUtente(user_id)
+        rank = Points.Points().getRank(u) if u else 999
+        if rank == 1: t = "👑 Maestro del Livello"
+        elif rank <= 3: t = "🥇 Gran Maestro"
+        elif rank <= 10: t = "🥈 Campione Mondiale"
+        else: t = "🥉 Combattente Z"
+        bot.answer_callback_query(call.id, f"Titolo: {t}\nPosizione in classifica: #{rank}", show_alert=True)
+        return
+        
+    elif call.data == "web_skin":
+        BotCommands(call.message, bot, user_id=user_id).handle_choose_character_v2()
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        return
+
+    elif call.data == "faz_crea_info":
+        bot.answer_callback_query(call.id, "Per creare una fazione scrivi in chat: /crea_fazione [NomeDellaTuaFazione]", show_alert=True)
+        return
+    
+    elif call.data == "faz_lista":
+        BotCommands(call.message, bot, user_id=user_id).handle_fazioni()
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        return
+    
+    elif call.data == "faz_classifica":
+        BotCommands(call.message, bot, user_id=user_id).handle_classifica_fazioni()
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        return
+
+    elif call.data == "faz_settings":
+        BotCommands(call.message, bot, user_id=user_id).handle_impostazioni_fazione()
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        return
+    
+    elif call.data == "faz_gestione_info":
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        gest_msg = "🛠️ **COMANDI DI GESTIONE** 🛠️\n\n"
+        gest_msg += "• `/kick_fazione @utente`: Caccia un membro.\n"
+        gest_msg += "• `/desc_fazione Testo`: Cambia la descrizione.\n"
+        gest_msg += "• `/set_img_fazione URL`: Cambia l'immagine.\n"
+        gest_msg += "• `/set_fazione_livello LV`: Imposta livello minimo.\n\n"
+        gest_msg += "Scrivili direttamente in chat!"
+        bot.send_message(call.message.chat.id, gest_msg, parse_mode='Markdown')
+        return
+
+    elif call.data == "faz_abbandona_info":
+        try: bot.answer_callback_query(call.id)
+        except: pass
+        bot.send_message(call.message.chat.id, "🚩 Per lasciare la fazione, scrivi in chat: `/abbandona_fazione`", parse_mode='Markdown')
+        return
+
 
     action = call.data
 
@@ -2973,8 +3977,25 @@ def handle_inline_buttons(call):
                 bot.answer_callback_query(call.id, "Appartieni già a una fazione!")
                 return
                 
-            fazione = session.query(Fazione).get(fazione_id)
+            fazione = session.get(Fazione, fazione_id)
             if fazione:
+                # 1. Capacity Check
+                count = session.query(Utente).filter_by(id_fazione=fazione.id).count()
+                if count >= fazione.max_members:
+                    bot.answer_callback_query(call.id, "⚠️ Questa fazione è al completo!", show_alert=True)
+                    return
+                
+                # 2. Level Check
+                if db_utente.livello < fazione.req_livello:
+                    bot.answer_callback_query(call.id, f"⚠️ Requisito non rispettato: serve il livello {fazione.req_livello}!", show_alert=True)
+                    return
+                
+                # 3. Privacy Check (is_open)
+                if not fazione.is_open and fazione.is_custom:
+                     # Only allow if the leader invited them? For now, just block and say it's private.
+                     bot.answer_callback_query(call.id, "⚠️ Questa fazione è privata. Chiedi un invito al leader.", show_alert=True)
+                     return
+
                 db_utente.id_fazione = fazione.id
                 session.commit()
                 bot.answer_callback_query(call.id, f"Ti sei unito a: {fazione.nome}!")
@@ -3133,7 +4154,7 @@ def handle_inline_buttons(call):
                                 
                                 # Faction points
                                 if u.id_fazione:
-                                    fazione = session.query(Fazione).get(u.id_fazione)
+                                    fazione = session.get(Fazione, u.id_fazione)
                                     if fazione:
                                         faction_points = 500 + int(contribution_bonus / 2)
                                         fazione.punteggio += faction_points
@@ -4554,6 +5575,17 @@ def handle_inline_buttons(call):
                                 )
                                 session.add(new_key)
                                 loot_msg += f"🗝 **{p_user.nome}** ha trovato una **Chiave del Dungeon** rara!\n"
+
+                        # --- Drop Semi di Fagiolo per l'Orto (60% chance) ---
+                        if random.randint(1, 100) <= 60:
+                            seed_drop = random.choice(["Seme di Balzar", "Seme Senzu Puro", "Seme Dorato"])
+                            session.add(Collezionabili(
+                                id_telegram=str(p.user_id),
+                                oggetto=seed_drop,
+                                data_acquisizione=datetime.datetime.now(),
+                                quantita=1
+                            ))
+                            loot_msg += f"🌱 **{p_user.nome}** ha trovato un **{seed_drop}** per il Giardino!\n"
                 
                 # --- NEW: Achievement Boss Kill Check (Solo Fight Requirement) ---
                 # Find achievements related to this boss
@@ -4811,19 +5843,29 @@ def kamehouse_regen_job():
     try:
         resting_users = session.query(Utente).filter_by(is_resting=True).all()
         for u in resting_users:
-            max_vita = 50 + ((u.stat_vita or 0) * 10)
-            max_aura = 60 + ((u.stat_aura or 0) * 5)
+            eq_items = session.query(UserEquipment).filter_by(user_id=u.id_telegram, is_equipped=True).all()
+            eq_vita = sum((e.bonus_vita or 0) for e in eq_items)
+            eq_aura = sum((e.bonus_aura or 0) for e in eq_items)
+            max_vita = 50 + (((u.stat_vita or 0) + eq_vita) * 10)
+            max_aura = 60 + (((u.stat_aura or 0) + eq_aura) * 5)
             
             # Use explicit current values or defaults
             curr_vita = u.vita if u.vita is not None else 50
             curr_aura = u.aura if u.aura is not None else 60
             
-            # Apply regen (+2 per minute)
+            # Apply regen based on Kame House Level (Lv 1: +2, Lv 2: +4, Lv 3: +6, Lv 4: +8, Lv 5: +10)
+            kh_level = 1
+            if u.id_fazione:
+                faz = session.query(Fazione).filter_by(id=u.id_fazione).first()
+                if faz:
+                    kh_level = getattr(faz, "kamehouse_level", 1) or 1
+            regen_amt = min(10, max(2, kh_level * 2))
+
             if curr_vita < max_vita:
-                u.vita = min(max_vita, curr_vita + 2)
+                u.vita = min(max_vita, curr_vita + regen_amt)
             
             if curr_aura < max_aura:
-                u.aura = min(max_aura, curr_aura + 2)
+                u.aura = min(max_aura, curr_aura + regen_amt)
             
             # If full, kick out
             if (u.vita or 0) >= max_vita and (u.aura or 0) >= max_aura:
@@ -4892,6 +5934,11 @@ def bot_polling_thread():
 # Avvio del programma
 if __name__ == "__main__":
     try:
+        # Avvio del server web per il pannello utente
+        web_host = getattr(settings, "WEB_HOST", "0.0.0.0")
+        web_port = getattr(settings, "WEB_PORT", 5000)
+        start_web_server_thread(host=web_host, port=web_port)
+
         # Creazione e avvio del thread per il polling del bot
         polling_thread = threading.Thread(target=bot_polling_thread)
         polling_thread.daemon = True # Make it a daemon so it dies with the main thread

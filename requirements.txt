@@ -1,3 +1,5 @@
 pyTelegramBotAPI
 SQLAlchemy
 schedule
+Flask>=2.0.0
+

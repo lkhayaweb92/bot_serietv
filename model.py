@@ -104,47 +104,39 @@ class UserTransformation(Base):
     is_active = Column(Boolean, default=False)
 
 class Database:
+    _engine = None
+    _session_factory = None
+    _initialized = False
+
     def __init__(self):
-        engine = create_engine('sqlite:///dbz.db', connect_args={'timeout': 30})
-        create_table(engine)
-        self.Session = sessionmaker(bind=engine)
+        if Database._engine is None:
+            from sqlalchemy import event
+            eng = create_engine('sqlite:///dbz.db', connect_args={'timeout': 30, 'check_same_thread': False})
+            @event.listens_for(eng, "connect")
+            def set_sqlite_pragma(dbapi_connection, connection_record):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=30000")
+                cursor.close()
+            Database._engine = eng
+            Database._session_factory = sessionmaker(bind=eng)
+        if not Database._initialized:
+            Database._initialized = True
+            create_table(Database._engine)
+        self.Session = Database._session_factory
 
     def startMarkup(self,utente=None):
-        markup = types.ReplyKeyboardMarkup()
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
 
         markup.add('👤 Profilo PG','🎒 Inventario','🛒 Negozio')
         if utente is not None:
-            markup.add('👾 Scegli il personaggio', '🐢 Kame House')
             markup.add('🏆 Obiettivi Saga', '📖 Saga Pass')
             
             # Check Daily
             import datetime
             oggi = datetime.datetime.now().date()
             if not utente.last_daily or utente.last_daily.date() != oggi:
-                markup.add('🏪 Mercato', '🎁 Premio Giornaliero')
-            else:
-                markup.add('🏪 Mercato')
-        else:
-            markup.add('🏪 Mercato')
-        
-        # Controlled Dungeon Visibility
-        show_dungeon = False
-        is_admin = Utente().isAdmin(utente)
-        
-        if is_admin:
-            show_dungeon = True
-        else:
-            # Check for active dungeon
-            session = self.Session()
-            try:
-                active = session.query(ActiveDungeon).filter_by(is_active=True).first()
-                if active:
-                    show_dungeon = True
-            except: pass
-            finally: session.close()
-
-        if show_dungeon:
-            markup.add('🏰 Dungeon')
+                markup.add('🎁 Premio Giornaliero')
 
         return markup
 
@@ -349,6 +341,32 @@ def create_table(engine):
     try:
         from sqlalchemy import inspect
         if inspect(engine).has_table("fazione"):
+            try:
+                with engine.connect() as conn:
+                    try:
+                        conn.execute(text("ALTER TABLE fazione ADD COLUMN kamehouse_level INTEGER DEFAULT 1"))
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute(text("ALTER TABLE fazione ADD COLUMN giardino_level INTEGER DEFAULT 1"))
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute(text("ALTER TABLE fazione ADD COLUMN villaggio_level INTEGER DEFAULT 1"))
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute(text("ALTER TABLE fazione ADD COLUMN fucina_level INTEGER DEFAULT 1"))
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute(text("ALTER TABLE user_equipment ADD COLUMN plus_level INTEGER DEFAULT 0"))
+                    except Exception:
+                        pass
+                    conn.commit()
+            except Exception:
+                pass
+
             if session.query(Fazione).count() == 0:
                 fazioni = [
                     Fazione(nome="Squadra Z", descrizione="Protettori della Terra, combattono per la pace nell'universo.", link_immagine="https://static.wikia.nocookie.net/dragonball/images/e/ef/Z_Fighters_BoG_01.png"),
@@ -357,6 +375,55 @@ def create_table(engine):
                 ]
                 session.add_all(fazioni)
                 session.commit()
+
+        # Seed cronologico completo Saghe & Obiettivi Dungeon
+        if inspect(engine).has_table("achievement_category") and inspect(engine).has_table("achievement"):
+            SAGA_SEED = [
+                ("Saga di Pilaf", "L'inizio dell'avventura di Goku e Bulma alla ricerca delle 7 Sfere.", "🐉", "pilaf", "50"),
+                ("Saga del 21° Torneo Tenkaichi", "Il primo torneo di arti marziali di Goku e Crilin.", "🥋", "tenkaichi21", "75"),
+                ("Saga del Red Ribbon", "La battaglia contro l'esercito del Fiocco Rosso e Tao Pai Pai.", "🎀", "red_ribbon", "100"),
+                ("Saga del 22° Torneo Tenkaichi", "La sfida contro gli allievi della Gru: Tenshinhan e Jiaozi.", "🏆", "tenkaichi22", "120"),
+                ("Saga del Grande Mago Piccolo", "Lo scontro con il demone Piccolo che minaccia la Terra.", "😈", "piccolo_daimao", "150"),
+                ("Saga del 23° Torneo Tenkaichi", "Goku adulto affronta Piccolo Jr. nella finale mondiale.", "🥇", "tenkaichi23", "180"),
+                ("Saga dei Saiyan", "L'arrivo di Radish, Nappa e del Principe Vegeta sulla Terra.", "⚡", "vegeta", "300"),
+                ("Saga di Freezer", "La ricerca delle Sfere su Namecc contro la Squadra Ginew e Freezer.", "🛸", "freezer", "600"),
+                ("Saga di Garlic Jr.", "La minaccia dell'Acqua Nera e di Garlic Jr. Immortale.", "🌑", "garlic_jr", "750"),
+                ("Saga di Cell", "La minaccia dei Cyborg del Dr. Gero e del bio-androide Cell.", "🧬", "androidi_cell", "1000"),
+                ("Saga del Torneo delle Quattro Galassie", "Il grande torneo dell'Aldilà contro Paikuhan.", "🌌", "quattro_galassie", "1100"),
+                ("Saga di Majin Bu", "Dalla minaccia di Babidy allo scontro finale con Kid Bu.", "🍬", "majin_bu", "1400"),
+                ("Saga delle Sfere Nere", "Il viaggio nello spazio di Goku, Pan e Trunks (DB GT).", "🌟", "gt_stelle_nere", "1600"),
+                ("Saga di Baby", "Il parassita Tsufuru prende il controllo dei Saiyan.", "👾", "gt_baby", "1800"),
+                ("Saga di Super 17", "La fusione dei due C-17 minaccia la Terra.", "🤖", "gt_super17", "2000"),
+                ("Saga dei Draghi Malvagi", "La battaglia finale contro i sette Draghi Oscuri e Omega Shenron.", "🐲", "gt_draghi_malvagi", "2400"),
+                ("Saga della Battaglia degli Dei", "L'arrivo di Beerus, il Dio della Distruzione.", "🔮", "super_beerus", "2800"),
+                ("Saga della Resurrezione di 'F'", "Il ritorno di Freezer nella sua forma Golden.", "👑", "super_golden_f", "3100"),
+                ("Saga dell'Universo 6", "Il torneo tra il Sesto e il Settimo Universo contro Hit.", "🥊", "super_u6", "3400"),
+                ("Saga di Trunks del Futuro", "Lo scontro apocalittico contro Zamasu e Goku Black.", "🗡️", "super_black", "3800"),
+                ("Saga della Sopravvivenza dell'Universo", "Il Torneo del Potere contro Jiren.", "🔥", "super_top", "4200"),
+                ("Saga di Broly", "La furia incontrollabile del Saiyan Leggendario Broly.", "💥", "super_broly", "5000"),
+            ]
+            existing_cats = {c.nome: c for c in session.query(AchievementCategory).all() if c.nome}
+            for s_name, s_desc, s_icon, dg_id, rew_pts in SAGA_SEED:
+                cat = existing_cats.get(s_name)
+                if not cat:
+                    cat = AchievementCategory(nome=s_name, descrizione=s_desc, icona=s_icon)
+                    session.add(cat)
+                    session.flush()
+                    existing_cats[s_name] = cat
+                has_dg_ach = session.query(Achievement).filter_by(category_id=cat.id, tipo="dungeon_clear", requisito_valore=dg_id).first()
+                if not has_dg_ach:
+                    session.add(Achievement(
+                        category_id=cat.id,
+                        nome=f"Completa il Dungeon: {s_name}",
+                        descrizione=f"Sconfiggi il Boss Finale del Dungeon '{s_name}' a 3 stanze.",
+                        tipo="dungeon_clear",
+                        requisito_valore=dg_id,
+                        premio_tipo="fagioli",
+                        premio_valore=rew_pts,
+                        punti_achievement=20,
+                        n_ordine=1
+                    ))
+            session.commit()
     except Exception as e:
         print(f"Error seeding factions: {e}")
         session.rollback()
@@ -371,6 +438,52 @@ class Fazione(Base):
     descrizione = Column(String(128))
     punteggio = Column(Integer, default=0)
     link_immagine = Column(String(256))
+    is_custom = Column(Boolean, default=False)
+    creator_id = Column(Integer, nullable=True) # ID Telegram del fondatore
+    max_members = Column(Integer, default=50) # 5 per base, 50 per custom
+    req_livello = Column(Integer, default=1) # Livello minimo richiesto per entrare
+    is_open = Column(Boolean, default=True) # Se serve l'invito o no
+    kamehouse_level = Column(Integer, default=1) # Livello Kame House (1..5)
+    giardino_level = Column(Integer, default=1) # Livello Giardino Senzu (1..5)
+    villaggio_level = Column(Integer, default=1) # Livello Villaggio (1..5) -> 5, 10, 15, 20, 25 posti
+    fucina_level = Column(Integer, default=1) # Livello Armeria / Fucina Z (1..5)
+
+class GardenSlot(Base):
+    __tablename__ = "garden_slot"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    slot_index = Column(Integer, nullable=False) # 1..5
+    seed_type = Column(String(64), nullable=True) # "Seme di Balzar", "Seme Senzu Puro", "Seme Dorato"
+    plant_time = Column(DateTime, nullable=True)
+    ready_time = Column(DateTime, nullable=True)
+    harvest_yield = Column(Integer, default=0)
+
+class ForgeSlot(Base):
+    __tablename__ = "forge_slot"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    item_key = Column(String(64), nullable=True)
+    item_name = Column(String(128), nullable=True)
+    start_time = Column(DateTime, nullable=True)
+    ready_time = Column(DateTime, nullable=True)
+
+class UserEquipment(Base):
+    __tablename__ = "user_equipment"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    item_key = Column(String(64), nullable=False)
+    name = Column(String(128), nullable=False)
+    slot = Column(String(32), nullable=False)
+    rarity = Column(String(32), nullable=False)
+    bonus_danno = Column(Integer, default=0)
+    bonus_resistenza = Column(Integer, default=0)
+    bonus_velocita = Column(Integer, default=0)
+    bonus_vita = Column(Integer, default=0)
+    bonus_aura = Column(Integer, default=0)
+    bonus_crit = Column(Integer, default=0)
+    is_equipped = Column(Boolean, default=False)
+    plus_level = Column(Integer, default=0)
+    forged_at = Column(DateTime, default=datetime.now)
 
 class Utente(Base):
     __tablename__ = "utente"
@@ -392,6 +505,7 @@ class Utente(Base):
     abbonamento_attivo =  Column('abbonamento_attivo',Integer)
     last_radar_purchase = Column('last_radar_purchase', DateTime) # For 12h cooldown
     last_daily = Column('last_daily', DateTime) # For /daily command
+    last_active = Column('last_active', DateTime, default=datetime.now) # For faction inactivity check
     
     # New Stats
     stat_vita = Column('stat_vita', Integer, default=0)
@@ -712,9 +826,30 @@ class Utente(Base):
         # Stats Box
         msg += "╔═══🕹═══╗\n"
         
-        # HP/MP Bars
-        max_vita = 50 + ((utente.stat_vita or 0) * 10)
-        max_aura = 60 + ((utente.stat_aura or 0) * 5)
+        # Fetch equipment bonuses & Kame House level
+        eq_b = {"danno": 0, "resistenza": 0, "velocita": 0, "vita": 0, "aura": 0, "crit": 0}
+        regen_amt = 2
+        s_prof = Database().Session()
+        try:
+            equipped_items = s_prof.query(UserEquipment).filter_by(user_id=utente.id_telegram, is_equipped=True).all()
+            for eq in equipped_items:
+                eq_b["danno"] += (eq.bonus_danno or 0)
+                eq_b["resistenza"] += (eq.bonus_resistenza or 0)
+                eq_b["velocita"] += (eq.bonus_velocita or 0)
+                eq_b["vita"] += (eq.bonus_vita or 0)
+                eq_b["aura"] += (eq.bonus_aura or 0)
+                eq_b["crit"] += (eq.bonus_crit or 0)
+            if utente.id_fazione:
+                faz_kh = s_prof.query(Fazione).filter_by(id=utente.id_fazione).first()
+                if faz_kh:
+                    kh_lv = getattr(faz_kh, "kamehouse_level", 1) or 1
+                    regen_amt = min(10, max(2, kh_lv * 2))
+        finally:
+            s_prof.close()
+
+        # HP/MP Bars (include equipment bonuses)
+        max_vita = 50 + (((utente.stat_vita or 0) + eq_b["vita"]) * 10)
+        max_aura = 60 + (((utente.stat_aura or 0) + eq_b["aura"]) * 5)
         
         current_vita = utente.vita if utente.vita is not None else 50
         current_aura = utente.aura if utente.aura is not None else 60
@@ -722,11 +857,11 @@ class Utente(Base):
         msg += f"❤️ {draw_bar(current_vita, max_vita)} {current_vita}/{max_vita}\n"
         msg += f"💙 {draw_bar(current_aura, max_aura)} {current_aura}/{max_aura}\n\n"
         
-        # Detailed Stats
-        danno = 10 + (utente.stat_danno or 0) * 2
-        res = min(75, (utente.stat_resistenza or 0))
-        crit = (utente.stat_crit_rate or 0)
-        vel = (utente.stat_velocita or 0)
+        # Detailed Stats (include equipment bonuses)
+        danno = 10 + ((utente.stat_danno or 0) + eq_b["danno"]) * 2
+        res = min(75, (utente.stat_resistenza or 0) + eq_b["resistenza"])
+        crit = (utente.stat_crit_rate or 0) + eq_b["crit"]
+        vel = (utente.stat_velocita or 0) + eq_b["velocita"]
         
         msg += f"⚔️ Danno: {danno}\n"
         msg += f"🛡️ Res: {res}% | 💥 Crit: {crit}% | ⚡️ Vel: {vel}\n\n"
@@ -758,8 +893,8 @@ class Utente(Base):
         msg += "────────────────────\n"
         
         # Kame House Status
-        rest_hp = "+2 HP" if utente.is_resting else "+0 HP"
-        rest_mp = "+2 MP" if utente.is_resting else "+0 MP"
+        rest_hp = f"+{regen_amt} HP" if utente.is_resting else "+0 HP"
+        rest_mp = f"+{regen_amt} MP" if utente.is_resting else "+0 MP"
         msg += f"🛌 Riposo: {rest_hp}/{rest_mp}\n"
         
         if not selected_level:
@@ -1761,13 +1896,21 @@ def spawn_random_seasonal_boss(only_boss=False):
              markup.keyboard[0][0].callback_data = f"raid_atk_{raid.id}"
              markup.keyboard[0][1].callback_data = f"raid_spc_{raid.id}"
 
+        sent_msg = None
         if boss.image_url:
             try:
                 sent_msg = bot.send_photo(Tecnologia_GRUPPO, boss.image_url, caption=msg_text, parse_mode='Markdown', reply_markup=markup)
-            except:
+            except Exception:
+                sent_msg = None
+        if sent_msg is None:
+            try:
+                import io
+                from mob_images import generate_mob_png_bytes
+                buf = io.BytesIO(generate_mob_png_bytes(boss.nome, boss.nome))
+                buf.name = "mob.png"
+                sent_msg = bot.send_photo(Tecnologia_GRUPPO, buf, caption=msg_text, parse_mode='Markdown', reply_markup=markup)
+            except Exception:
                 sent_msg = bot.send_message(Tecnologia_GRUPPO, msg_text, parse_mode='Markdown', reply_markup=markup)
-        else:
-            sent_msg = bot.send_message(Tecnologia_GRUPPO, msg_text, parse_mode='Markdown', reply_markup=markup)
 
         raid.message_id = sent_msg.message_id
         session.commit()
